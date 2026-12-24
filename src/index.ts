@@ -13,7 +13,7 @@
  *                     dsh ≥ 0.1.7 的 `deepseek-account` 路由)
  * - `kimi-coding`    → GET {baseURL}/v1/usages                 (订阅配额: 5h/weekly/monthly 窗口;
  *                     会员到期后接口回 `{}`，卡片如实报告“无生效套餐”而不是留空)
- * - `mistral`        → GET {baseURL}/v1/billing/budget + /v1/billing/subscription
+ * - `mistral`        → GET {baseURL}/v1/billing/budget
  *                     (API 与 Vibe 两个月度额度; 推理 key 即可读, 无需后台 cookie)
  * - `moonshot`       → GET {baseURL}/users/me/balance          (开放平台余额)
  * - `openrouter`     → GET {origin}/api/v1/credits             (credit 总额与已用量)
@@ -302,7 +302,7 @@ function ownsCredentials(kind: ProviderKind): boolean {
  * Best-effort human detail from a provider error body: Volcengine's OpenTOP
  * `ResponseMetadata.Error` (whose `Code` carries the actionable part, e.g.
  * `AccessDenied` or `InvalidAccessKey`), the OpenAI-shaped `error.message`,
- * or a bare `message`/`msg`.
+ * or a bare `message`/`msg`/`detail`.
  */
 function errorDetail(body: any): string | undefined {
   const volc = body?.ResponseMetadata?.Error
@@ -311,7 +311,7 @@ function errorDetail(body: any): string | undefined {
       .filter((part): part is string => part !== undefined && part !== '')
     if (parts.length > 0) return parts.join(': ')
   }
-  const detail = body?.error?.message ?? body?.message ?? body?.msg
+  const detail = body?.error?.message ?? body?.message ?? body?.msg ?? body?.detail
   return typeof detail === 'string' && detail !== '' ? detail : undefined
 }
 
@@ -504,24 +504,18 @@ const ADAPTERS: Record<ProviderKind, QuotaAdapter> = {
     view: 'usage',
     match: /api\.mistral\.ai/i,
     async fetch(baseURL, apiKey, signal) {
-      // Mistral's own Vibe CLI reads these two billing endpoints with the
-      // ordinary inference key, so no console cookie is involved. The budgets
-      // are the organization's (every key reads the same pair); this card shows
-      // both months rather than picking by key kind, which needs another
-      // console-origin request (`console.mistral.ai/api/vibe/whoami`) that a
-      // key alone cannot always reach.
+      // Mistral's own Vibe CLI reads `/v1/billing/budget` with the ordinary
+      // inference key, so no console cookie is involved. Both monthly budgets
+      // belong to the organization (every key reads the same pair); showing
+      // both avoids a separate console-origin `whoami` call and keeps both
+      // direct API (`api_budget`) and Vibe allowances visible.
       const base = root(baseURL)
       const billing = base.endsWith('/v1') ? `${base}/billing` : `${base}/v1/billing`
       const budgetBody = await fetchJson(`${billing}/budget`, apiKey, signal)
-      // The card is useful without the plan name, so a subscription failure
-      // must not sink the budgets; budgets alone still render.
-      let subscriptionBody: unknown
-      try {
-        subscriptionBody = await fetchJson(`${billing}/subscription`, apiKey, signal)
-      } catch {
-        subscriptionBody = undefined
+      if (budgetBody === null || typeof budgetBody !== 'object' || Array.isArray(budgetBody)) {
+        throw new Error('unexpected billing response')
       }
-      const { usages } = parseMistralUsage(budgetBody, subscriptionBody)
+      const usages = parseMistralUsage(budgetBody)
       if (usages.length > 0) return { balances: null, usages }
       // Both blocks absent (or with no allowance) means this organization has
       // no monthly budget at all — an account state, not a parse failure.
