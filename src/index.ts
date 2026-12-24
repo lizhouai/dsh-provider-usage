@@ -33,7 +33,8 @@
  *                     (火山方舟 Agent Plan 5h/weekly/monthly; IAM AK/SK V4 签名, 见 volcengine-ark.ts)
  * - `volcengine-ark-coding` → POST open.volcengineapi.com GetCodingPlanUsage
  *                     (火山方舟 Coding Plan session/weekly/monthly; 同一对 AK/SK)
- * - `commandcode`    → GET {origin}/alpha/billing/credits         (Command Code 订阅 5h/weekly 窗口 + 月度积分)
+ * - `commandcode`    → GET {origin}/alpha/billing/credits
+ *                     (Command Code 5h/weekly 窗口 + 月度/预付积分; 可选补查 subscriptions 与当期 usage/summary)
  *
  * The browser widget polls `usage/list` on its own configurable interval, so
  * this service stays stateless: every call fetches live values.
@@ -66,7 +67,7 @@ import {
 import { orderUsageRows, toNumber, toResetAt, NoActiveSubscriptionError, type BalanceRow, type ProviderUsageView, type UsageListResult, type UsageRow } from './wire.ts'
 import { parseKimiUsages } from './kimi.ts'
 import { parseMistralUsage } from './mistral.ts'
-import { parseCommandCodeUsage } from './commandcode.ts'
+import { hasCommandCodeMonthlyCredits, parseCommandCodeSubscription, parseCommandCodeUsage } from './commandcode.ts'
 import { parseZaiUsage } from './zai.ts'
 import {
   ACCESS_KEY_REFS,
@@ -425,6 +426,31 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+/** Sub-timeout for best-effort enrichment calls (e.g. Command Code's optional
+    subscriptions/summary lookups) so a slow secondary endpoint cannot eat the
+    whole poll budget. */
+const ENRICHMENT_TIMEOUT_MS = 5000
+
+/** Run an async call under a child AbortSignal capped at `ms`, cleaning up its
+    timer as soon as the call settles. */
+async function withSubTimeout<T>(parent: AbortSignal, ms: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController()
+  const onParentAbort = () => controller.abort(parent.reason)
+  if (parent.aborted) {
+    controller.abort(parent.reason)
+  } else {
+    parent.addEventListener('abort', onParentAbort, { once: true })
+  }
+  const timer = setTimeout(() => controller.abort(new DOMException('enrichment timed out', 'TimeoutError')), ms)
+  timer.unref?.()
+  try {
+    return await fn(controller.signal)
+  } finally {
+    clearTimeout(timer)
+    parent.removeEventListener('abort', onParentAbort)
+  }
+}
+
 function failView(id: string, displayName: string, kind: ProviderUsageView['kind'], status: ProviderUsageView['status'], message: string | null, active: boolean): ProviderUsageView {
   return { id, displayName, kind, status, message, balances: null, usages: null, active }
 }
@@ -531,20 +557,51 @@ const ADAPTERS: Record<ProviderKind, QuotaAdapter> = {
   commandcode: {
     view: 'usage',
     match: /commandcode\.ai/i,
+    headers: { 'user-agent': `dsh-provider-usage/${version}` },
     async fetch(baseURL, apiKey, signal) {
       // Command Code (api.commandcode.ai) subscription quota. The route baseURL
-      // is the inference endpoint (/provider/v1); the billing endpoints hang
-      // off the host root under /alpha. The usage summary is best-effort —
-      // its failure must not fail the whole probe, only the credits row.
+      // is the inference endpoint (/provider/v1 or /provider); the billing
+      // endpoints hang off the host root under /alpha.
+      //
+      // Primary call: /alpha/billing/credits carries the 5h/weekly windows and
+      // remaining credit pools. Optional enrichment (best-effort, short
+      // sub-timeout) reads /alpha/billing/subscriptions for currentPeriodStart/
+      // End and then /alpha/usage/summary?since=<currentPeriodStart> for
+      // current-period `totalCost`. Calling usage/summary without `since`
+      // returns lifetime spend across all cycles, so it is skipped when the
+      // subscription start is unavailable.
       const origin = new URL(baseURL).origin
-      const body = await fetchJson(`${origin}/alpha/billing/credits`, apiKey, signal)
-      let summary: any
-      try {
-        summary = await fetchJson(`${origin}/alpha/usage/summary`, apiKey, signal)
-      } catch {
-        summary = null
+      const body = await fetchJson(`${origin}/alpha/billing/credits`, apiKey, signal, this.headers)
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        throw new Error('unexpected billing response')
       }
-      return { balances: null, usages: parseCommandCodeUsage(body, summary) }
+      let subscription: any = null
+      let summary: any = null
+      if (hasCommandCodeMonthlyCredits(body)) {
+        try {
+          subscription = await withSubTimeout(signal, ENRICHMENT_TIMEOUT_MS, (subSignal) =>
+            fetchJson(`${origin}/alpha/billing/subscriptions`, apiKey, subSignal, this.headers),
+          )
+        } catch {
+          subscription = null
+        }
+        const { periodStart } = parseCommandCodeSubscription(subscription)
+        if (periodStart !== null) {
+          try {
+            summary = await withSubTimeout(signal, ENRICHMENT_TIMEOUT_MS, (subSignal) =>
+              fetchJson(
+                `${origin}/alpha/usage/summary?since=${encodeURIComponent(periodStart)}`,
+                apiKey,
+                subSignal,
+                this.headers,
+              ),
+            )
+          } catch {
+            summary = null
+          }
+        }
+      }
+      return { balances: null, usages: parseCommandCodeUsage(body, summary, subscription) }
     },
   },
 

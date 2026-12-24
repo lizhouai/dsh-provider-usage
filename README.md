@@ -24,14 +24,14 @@
   | `moonshot` | `moonshotai-cn`, `moonshotai` | `GET {baseURL}/users/me/balance` | available / voucher / cash balance |
   | `mistral` | `mistral` | `GET {baseURL}/v1/billing/budget` | this month's API and Vibe allowance windows (used percentage + reset countdown). **An ordinary inference key is enough — no console cookie**; both allowances are the organization's, so both rows are shown |
   | `kimi-coding` | `kimi-coding` | `GET {baseURL}/v1/usages` | 5h / weekly / monthly usage windows + reset countdown. A lapsed membership is reported as **“no active plan”** instead of a blank card — the endpoint answers `{}` (HTTP 200) once the plan ends |
-  | `commandcode` | `commandcode` | `GET {origin}/alpha/billing/credits` | 5h / weekly windows + monthly credits (usage summary is best-effort) |
+  | `commandcode` | `commandcode` | `GET {origin}/alpha/billing/credits` | 5h / weekly windows + monthly credits (billing period & period spend are best-effort) |
   | `openrouter` | `openrouter` | `GET {origin}/api/v1/credits` | credits used / total |
   | `github-copilot` | `github-copilot` | `GET api.github.com/copilot_internal/user` | plan usage snapshots (paid) or monthly usage (free) |
   | `openai-codex` | `openai-codex` | `GET {baseURL}/wham/usage` | ChatGPT subscription 5h / weekly windows + credits + spend control (**OAuth login**, not an API key — see the [setup guide](docs/provider-codex.md)) |
   | `openai` | `openai` | `GET {origin}/v1/organization/costs` | current-month spend (**admin key required**; a regular key fails with 403) |
   | `anthropic` | `anthropic` | `GET {baseURL}/v1/organizations/cost_report` | current-month spend (**admin key required**, `x-api-key` auth) |
   | `minimax` | `minimax`, `minimax-cn` | `GET {origin}/v1/api/openplatform/coding_plan/remains` | Coding Plan 5h / weekly remaining % |
-  | `zai` | `zai`, `zai-coding-cn` | `GET {origin}/api/monitor/usage/quota/limit` | GLM Coding Plan windows, `TOKENS_LIMIT` or `CREDIT_LIMIT` entries (raw key in `Authorization`, no Bearer) |
+  | `zai` | `zai`, `zai-coding-cn` | `GET {origin}/api/monitor/usage/quota/limit` | GLM Coding Plan 5h / weekly windows, `TOKENS_LIMIT` or `CREDIT_LIMIT` entries (raw key in `Authorization`, no Bearer) |
   | `opencode` | `opencode`, `opencode-go` | `GET {baseURL}/usage` | Zen Go rolling / weekly / monthly windows |
   | `vercel-ai-gateway` | `vercel-ai-gateway` | `GET {baseURL}/v1/credits` | team credit balance |
   | `xai` | `xai` | `GET {baseURL}/billing/credits` | prepaid balance (USD) |
