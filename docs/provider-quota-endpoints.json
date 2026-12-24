@@ -171,13 +171,37 @@
     },
     {
       "id": "mistral",
-      "support": "no",
-      "credentialType": null,
-      "reason": "无任何公开余额/用量查询接口；官方文档无 billing API，开源余额工具均标注 Console only。",
+      "support": "yes",
+      "credentialType": "api_key",
+      "credentialHint": "普通 Mistral 推理 API key（MISTRAL_API_KEY），无需控制台 cookie",
+      "endpoints": [
+        {
+          "kind": "monthly_budget",
+          "method": "GET",
+          "url": "https://api.mistral.ai/v1/billing/budget",
+          "headers": { "Authorization": "Bearer {MISTRAL_API_KEY}" },
+          "responseShape": "{ vibe_budget?:{ usage_percentage, included?, initial_budget?, currency?, reset_at, payg_enabled? }, api_budget?:{ ... } }",
+          "renders": "API · Month / Vibe · Month（两个组织级本月窗口）",
+          "warnings": [
+            "usage_percentage 为百分比（0–100），非金额",
+            "initial_budget 已弃用并将于 2027-01-15 移除（BILL-1927），优先以 included 判定是否有额度，缺 initial_budget 时回退为百分比窗口（limit: 100）",
+            "自 2026-12-01 起第三方直连 api.mistral.ai 均计入 api_budget，仅 Mistral Vibe harness（含 ACP）扣 vibe_budget",
+            "顶层扁平字段为 api_budget 副本，不作为第三个额度"
+          ]
+        },
+        {
+          "kind": "subscription_optional",
+          "method": "GET",
+          "url": "https://api.mistral.ai/v1/billing/subscription",
+          "headers": { "Authorization": "Bearer {MISTRAL_API_KEY}" },
+          "responseShape": "{ plan_name, payg_enabled, vibe_payg_enabled, enterprise }",
+          "warnings": ["本插件未调用，避免每次轮询多一次串行请求"]
+        }
+      ],
       "consoleUrl": "https://console.mistral.ai/usage",
       "sources": [
-        "https://github.com/hanmumuHL/check_balance",
-        "https://theneuralbase.com/mistral-api/learn/advanced/la-plateforme-dashboard-overview/"
+        "https://github.com/mistralai/mistral-vibe",
+        "https://github.com/yetone/magpie/blob/main/internal/provider/mistral_plan.go"
       ]
     },
     {
