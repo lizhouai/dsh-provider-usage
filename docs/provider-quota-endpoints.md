@@ -14,6 +14,8 @@
 | xai | yes | Management key (Bearer) | `GET https://management-api.x.ai/v1/billing/teams/{team_id}/prepaid/balance` |
 | mistral | yes | 推理 key (Bearer) | `GET /v1/billing/budget`（另 `/v1/billing/subscription` 可查套餐名，本插件未调用） |
 | volcengine-ark (Agent Plan / Coding Plan) | yes | IAM **AK/SK**（V4 HMAC-SHA256 签名） | `POST https://open.volcengineapi.com/?Action=GetAFPUsage\|GetCodingPlanUsage&Version=2024-01-01` |
+| commandcode | yes | 推理 key (Bearer) | `GET /alpha/billing/credits`（可选 `/alpha/billing/subscriptions` + `/alpha/usage/summary?since=...`） |
+| zai (GLM Coding Plan) | yes | 原始 key（`Authorization` 无 Bearer） | `GET /api/monitor/usage/quota/limit`（`TOKENS_LIMIT` / `CREDIT_LIMIT`） |
 
 ---
 
@@ -415,5 +417,88 @@ x-dsh-auth-token: <存储的账号 grant token>
 - **金额格式**：平台 Web 端 big.js 语法（允许 `0E-16`、`5.0000000000000000` 等十进制指数形式）。
 - **失效判定**：HTTP 401 或顶层 `code: 40003` 表示登录失效，只能重新走浏览器登录（token 不可刷新）。
 - **来源**：harness 包 `@deepseek-ai/dsh-deepseek-account-platform`（README 与 lib 实现，0.1.7-rc.2）。
+
+---
+
+## 9. commandcode — yes（CLI 同源 `/alpha` 内部计费接口）
+
+Command Code（`api.commandcode.ai`）的推理路由在 `/provider/v1`（或 `/provider`），计费与限额接口挂在域名根路径 `/alpha` 下，使用同一把 API key（`Authorization: Bearer <key>`；位于 Cloudflare 之后，建议附带产品 `User-Agent`）。
+
+### 9.1 额度与窗口（主请求）
+
+```
+GET https://api.commandcode.ai/alpha/billing/credits
+Authorization: Bearer <COMMANDCODE_API_KEY>
+```
+
+```json
+{
+  "credits": {
+    "monthlyCredits": 50.93,
+    "purchasedCredits": 0,
+    "freeCredits": 0
+  },
+  "windowLimits": {
+    "limited": true,
+    "fiveHour": { "used": 0.98, "cap": 14, "resetAt": 1790262790822 },
+    "weekly":   { "used": 19.06, "cap": 35, "resetAt": 1790429616789 }
+  }
+}
+```
+
+- `credits.monthlyCredits` / `purchasedCredits` / `freeCredits` 均为**当前剩余余额**（非发放总额）。
+- `windowLimits` 通常与 `credits` 同级，个别变体嵌套在 `credits.windowLimits` 下；`limited: false` 时无滚动限额。
+- `resetAt` 主形态为 Unix **毫秒**时间戳，适配器同时兼容秒级时间戳和 ISO-8601 字符串。
+
+### 9.2 账期与当期用量（可选增强，短超时尽力而为）
+
+```
+GET https://api.commandcode.ai/alpha/billing/subscriptions
+→ { "success": true, "data": { "planId": "individual-goat", "status": "active",
+    "currentPeriodStart": "2026-09-19T12:53:45.000Z",
+    "currentPeriodEnd": "2026-10-19T12:53:45.000Z" } }
+
+GET https://api.commandcode.ai/alpha/usage/summary?since=2026-09-19T12%3A53%3A45.000Z
+→ { "totalCost": 19.01, "totalCount": 6197, "totalTokens": 1066605925 }
+```
+
+- `/alpha/usage/summary` 的消费字段是 **`totalCost`**（不叫 `totalCredits`）；**不带 `since` 时返回的是账号历史累计花费**，因此仅在 `subscriptions` 返回有效 `currentPeriodStart` 时才请求 `summary`，避免把历史累计混入当期月度百分比。
+- `/alpha/billing/subscriptions` 偶发耗时 15–20s（`yetone/magpie` 记录），本插件对两次可选增强各自施加 5s 子超时，任一步失败均降级为仅展示剩余积分，不拖垮或阻塞主卡片。
+- **未覆盖**：组织账号需先调 `/alpha/whoami` 取 `org.id` 拼 `?orgId=...`，当前适配器未做这一步额外串行请求。
+- **来源**：`yetone/magpie`（`internal/provider/commandcode_plan.go`）、`onllm-dev/onWatch`（`internal/api/commandcode_types.go` / `commandcode_client.go`）、`cheaper-inference/OmniRoute`（`open-sse/services/usage/command-code.ts`）、`farion1231/cc-switch`（`src-tauri/src/services/coding_plan.rs`）。
+
+---
+
+## 10. zai（GLM Coding Plan）— yes
+
+国际站（`api.z.ai`）与国内站（`open.bigmodel.cn`）共用同一套监控端点，认证头为**裸 API key**（无 `Bearer ` 前缀）：
+
+```
+GET {origin}/api/monitor/usage/quota/limit
+Authorization: <ZAI_API_KEY>
+```
+
+```json
+{
+  "code": 200,
+  "msg": "Operation successful",
+  "data": {
+    "level": "lite",
+    "limits": [
+      { "type": "CREDIT_LIMIT", "unit": 3, "number": 5, "percentage": 16, "nextResetTime": 1788190030671 },
+      { "type": "CREDIT_LIMIT", "unit": 6, "number": 1, "percentage": 25, "nextResetTime": 1788344675994 },
+      { "type": "TIME_LIMIT",   "unit": 5, "number": 1, "percentage": 20, "nextResetTime": 1788999999999 }
+    ]
+  }
+}
+```
+
+- **条目类型**：老/部分档返回 `TOKENS_LIMIT`，新/credit 计费档返回 `CREDIT_LIMIT`，二者共用相同的 `percentage`（服务端权威已用百分比）与 `nextResetTime`（epoch 毫秒）；`TIME_LIMIT`（`unit: 5`）是月度 MCP/工具额度，面板忽略。
+- **窗口分类按 `unit` 锚定**（不可仅按 `nextResetTime` 排序猜测——周周期最后几小时周窗会比 5 小时窗更早重置，导致标反）：
+  - `unit: 3` → 小时窗口（常见 `number: 5` 或省略 → `5h limit`）；
+  - `unit: 6` → **周窗口（`weekly`）**，实测 `number` 同时出现过 `1` 和 `7`，故仅锚定 `unit: 6`；
+  - 缺失或未识别 `unit` 时回落到 `nextResetTime` 升序启发式，兼容老套餐。
+- **响应信封**：部分 `CREDIT_LIMIT` 响应省略 `success` 字段仅返回 `code: 200`；业务错误可能在 HTTP 200 内以 `success: false` 或非 200 `code`（如 `1000`）返回。
+- **来源**：`farion1231/cc-switch`（#3036 与 `coding_plan.rs`）、`deluo/glm-quota-line`、`puritysb/AgentDeck`、`S2P2/dsh-lab`。
 
 ---

@@ -262,6 +262,77 @@
         "https://github.com/volcengine/ark-cli/blob/main/skills/arkcli-usage/references/arkcli-usage-plan.md",
         "https://github.com/steipete/CodexBar/pull/2496"
       ]
+    },
+    {
+      "id": "commandcode",
+      "support": "yes",
+      "credentialType": "api_key",
+      "credentialHint": "普通 Command Code API key（COMMANDCODE_API_KEY），Bearer 认证；建议携带非默认 User-Agent 避免 Cloudflare 1010",
+      "endpoints": [
+        {
+          "kind": "credits_and_windows",
+          "method": "GET",
+          "url": "https://api.commandcode.ai/alpha/billing/credits",
+          "headers": { "Authorization": "Bearer {COMMANDCODE_API_KEY}" },
+          "responseShape": "{ credits:{ monthlyCredits, purchasedCredits, freeCredits }, windowLimits:{ limited?, fiveHour:{used,cap,resetAt}, weekly:{used,cap,resetAt} } }",
+          "warnings": [
+            "monthlyCredits/purchasedCredits/freeCredits 均为当前剩余额度，非月度发放总额",
+            "windowLimits 偶见嵌套在 credits.windowLimits 下；limited===false 时无滚动窗口",
+            "resetAt 主形态为 epoch 毫秒，同时兼容秒级和 ISO-8601 字符串"
+          ]
+        },
+        {
+          "kind": "subscription_optional",
+          "method": "GET",
+          "url": "https://api.commandcode.ai/alpha/billing/subscriptions",
+          "headers": { "Authorization": "Bearer {COMMANDCODE_API_KEY}" },
+          "responseShape": "{ success?, data:{ planId, status, currentPeriodStart, currentPeriodEnd } }",
+          "warnings": ["偶发耗时 15-20s，适配器用 5s 子超时尽力而为；success:false 也可出现在 HTTP 200 中"]
+        },
+        {
+          "kind": "usage_summary_optional",
+          "method": "GET",
+          "url": "https://api.commandcode.ai/alpha/usage/summary",
+          "headers": { "Authorization": "Bearer {COMMANDCODE_API_KEY}" },
+          "query": { "since": "currentPeriodStart (ISO-8601)" },
+          "responseShape": "{ totalCost, totalCount, totalTokens }",
+          "warnings": ["消费字段为 totalCost（非 totalCredits）；不带 since 会返回账号历史累计消费，仅在获取到 currentPeriodStart 时查询"]
+        }
+      ],
+      "notCovered": ["组织账号 ?orgId=...（需先调 /alpha/whoami）"],
+      "sources": [
+        "https://github.com/yetone/magpie/blob/main/internal/provider/commandcode_plan.go",
+        "https://github.com/onllm-dev/onWatch/blob/main/internal/api/commandcode_types.go",
+        "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/services/usage/command-code.ts",
+        "https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/services/coding_plan.rs"
+      ]
+    },
+    {
+      "id": "zai",
+      "support": "yes",
+      "credentialType": "api_key",
+      "credentialHint": "GLM Coding Plan API key（ZAI_API_KEY / ZAI_CODING_CN_API_KEY）；Authorization 直接放原始 key，无 Bearer 前缀",
+      "endpoints": [
+        {
+          "kind": "plan_quota",
+          "method": "GET",
+          "url": "https://{api.z.ai|open.bigmodel.cn}/api/monitor/usage/quota/limit",
+          "headers": { "Authorization": "{ZAI_API_KEY}" },
+          "responseShape": "{ code?:200, success?:true, msg?, data:{ level?, limits:[{ type:'TOKENS_LIMIT'|'CREDIT_LIMIT'|'TIME_LIMIT', unit:3|6|5, number?, percentage, nextResetTime }] } }",
+          "renders": "5h limit (unit=3) / weekly (unit=6)；忽略 TIME_LIMIT (MCP/工具额度)",
+          "warnings": [
+            "同时支持 TOKENS_LIMIT 与 CREDIT_LIMIT",
+            "unit=6 为每周窗口（number 实测有 1 与 7 两种，仅锚定 unit），不是月度窗口",
+            "周周期末段周窗会早于 5h 窗重置，不能仅按 nextResetTime 排序猜测",
+            "部分 CREDIT_LIMIT 响应省略 success 字段；HTTP 200 内可能以 success:false 或非 200 code 报错"
+          ]
+        }
+      ],
+      "sources": [
+        "https://github.com/farion1231/cc-switch/issues/3036",
+        "https://github.com/deluo/glm-quota-line",
+        "https://github.com/puritysb/AgentDeck"
+      ]
     }
   ]
 }

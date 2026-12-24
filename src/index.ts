@@ -25,7 +25,7 @@
  * - `openai`         → GET {origin}/v1/organization/costs      (Admin key, 当月花费)
  * - `anthropic`      → GET {baseURL}/v1/organizations/cost_report (Admin key, 当月花费)
  * - `minimax`        → GET {origin}/v1/api/openplatform/coding_plan/remains (Coding Plan 5h/weekly)
- * - `zai`            → GET {origin}/api/monitor/usage/quota/limit (GLM Coding Plan 配额)
+ * - `zai`            → GET {origin}/api/monitor/usage/quota/limit (GLM Coding Plan 配额, TOKENS/CREDIT 窗口)
  * - `opencode`       → GET {baseURL}/usage                     (Zen Go 订阅 5h/weekly/monthly)
  * - `vercel-ai-gateway` → GET {baseURL}/v1/credits             (团队 credit 余额)
  * - `xai`            → GET {baseURL}/billing/credits           (预付余额; Management API 见注释)
@@ -33,6 +33,8 @@
  *                     (火山方舟 Agent Plan 5h/weekly/monthly; IAM AK/SK V4 签名, 见 volcengine-ark.ts)
  * - `volcengine-ark-coding` → POST open.volcengineapi.com GetCodingPlanUsage
  *                     (火山方舟 Coding Plan session/weekly/monthly; 同一对 AK/SK)
+ * - `commandcode`    → GET {origin}/alpha/billing/credits
+ *                     (Command Code 5h/weekly 窗口 + 月度/预付积分; 可选补查 subscriptions 与当期 usage/summary)
  *
  * The browser widget polls `usage/list` on its own configurable interval, so
  * this service stays stateless: every call fetches live values.
@@ -65,6 +67,8 @@ import {
 import { orderUsageRows, toNumber, toResetAt, NoActiveSubscriptionError, type BalanceRow, type ProviderUsageView, type UsageListResult, type UsageRow } from './wire.ts'
 import { parseKimiUsages } from './kimi.ts'
 import { parseMistralUsage } from './mistral.ts'
+import { hasCommandCodeMonthlyCredits, parseCommandCodeSubscription, parseCommandCodeUsage } from './commandcode.ts'
+import { parseZaiUsage } from './zai.ts'
 import {
   ACCESS_KEY_REFS,
   AGENT_PLAN_ACTIONS,
@@ -108,6 +112,7 @@ const PROVIDER_KINDS = [
   'xai',
   'volcengine-ark-agent',
   'volcengine-ark-coding',
+  'commandcode',
 ] as const
 
 type ProviderKind = (typeof PROVIDER_KINDS)[number]
@@ -263,6 +268,7 @@ const KNOWN_ROUTES: Record<string, { baseURL?: string; apiKeyEnv?: string; displ
   'minimax-cn': { baseURL: 'https://api.minimaxi.com/anthropic', apiKeyEnv: 'MINIMAX_CN_API_KEY', displayName: 'MiniMax CN' },
   zai: { baseURL: 'https://api.z.ai/api/coding/paas/v4', apiKeyEnv: 'ZAI_API_KEY', displayName: 'Z.AI' },
   'zai-coding-cn': { baseURL: 'https://open.bigmodel.cn/api/coding/paas/v4', apiKeyEnv: 'ZAI_CODING_CN_API_KEY', displayName: 'Z.AI Coding CN' },
+  commandcode: { baseURL: 'https://api.commandcode.ai/provider/v1', apiKeyEnv: 'COMMANDCODE_API_KEY', displayName: 'Command Code' },
   'qwen-token-plan': { baseURL: 'https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1', apiKeyEnv: 'QWEN_TOKEN_PLAN_API_KEY', displayName: 'Qwen Token Plan' },
   'qwen-token-plan-cn': { baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', apiKeyEnv: 'QWEN_TOKEN_PLAN_CN_API_KEY', displayName: 'Qwen Token Plan CN' },
   xiaomi: { baseURL: 'https://api.xiaomimimo.com/v1', apiKeyEnv: 'XIAOMI_API_KEY', displayName: 'Xiaomi MiMo' },
@@ -420,6 +426,31 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+/** Sub-timeout for best-effort enrichment calls (e.g. Command Code's optional
+    subscriptions/summary lookups) so a slow secondary endpoint cannot eat the
+    whole poll budget. */
+const ENRICHMENT_TIMEOUT_MS = 5000
+
+/** Run an async call under a child AbortSignal capped at `ms`, cleaning up its
+    timer as soon as the call settles. */
+async function withSubTimeout<T>(parent: AbortSignal, ms: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController()
+  const onParentAbort = () => controller.abort(parent.reason)
+  if (parent.aborted) {
+    controller.abort(parent.reason)
+  } else {
+    parent.addEventListener('abort', onParentAbort, { once: true })
+  }
+  const timer = setTimeout(() => controller.abort(new DOMException('enrichment timed out', 'TimeoutError')), ms)
+  timer.unref?.()
+  try {
+    return await fn(controller.signal)
+  } finally {
+    clearTimeout(timer)
+    parent.removeEventListener('abort', onParentAbort)
+  }
+}
+
 function failView(id: string, displayName: string, kind: ProviderUsageView['kind'], status: ProviderUsageView['status'], message: string | null, active: boolean): ProviderUsageView {
   return { id, displayName, kind, status, message, balances: null, usages: null, active }
 }
@@ -520,6 +551,57 @@ const ADAPTERS: Record<ProviderKind, QuotaAdapter> = {
       // Both blocks absent (or with no allowance) means this organization has
       // no monthly budget at all — an account state, not a parse failure.
       throw new NoActiveSubscriptionError()
+    },
+  },
+
+  commandcode: {
+    view: 'usage',
+    match: /commandcode\.ai/i,
+    headers: { 'user-agent': `dsh-provider-usage/${version}` },
+    async fetch(baseURL, apiKey, signal) {
+      // Command Code (api.commandcode.ai) subscription quota. The route baseURL
+      // is the inference endpoint (/provider/v1 or /provider); the billing
+      // endpoints hang off the host root under /alpha.
+      //
+      // Primary call: /alpha/billing/credits carries the 5h/weekly windows and
+      // remaining credit pools. Optional enrichment (best-effort, short
+      // sub-timeout) reads /alpha/billing/subscriptions for currentPeriodStart/
+      // End and then /alpha/usage/summary?since=<currentPeriodStart> for
+      // current-period `totalCost`. Calling usage/summary without `since`
+      // returns lifetime spend across all cycles, so it is skipped when the
+      // subscription start is unavailable.
+      const origin = new URL(baseURL).origin
+      const body = await fetchJson(`${origin}/alpha/billing/credits`, apiKey, signal, this.headers)
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        throw new Error('unexpected billing response')
+      }
+      let subscription: any = null
+      let summary: any = null
+      if (hasCommandCodeMonthlyCredits(body)) {
+        try {
+          subscription = await withSubTimeout(signal, ENRICHMENT_TIMEOUT_MS, (subSignal) =>
+            fetchJson(`${origin}/alpha/billing/subscriptions`, apiKey, subSignal, this.headers),
+          )
+        } catch {
+          subscription = null
+        }
+        const { periodStart } = parseCommandCodeSubscription(subscription)
+        if (periodStart !== null) {
+          try {
+            summary = await withSubTimeout(signal, ENRICHMENT_TIMEOUT_MS, (subSignal) =>
+              fetchJson(
+                `${origin}/alpha/usage/summary?since=${encodeURIComponent(periodStart)}`,
+                apiKey,
+                subSignal,
+                this.headers,
+              ),
+            )
+          } catch {
+            summary = null
+          }
+        }
+      }
+      return { balances: null, usages: parseCommandCodeUsage(body, summary, subscription) }
     },
   },
 
@@ -807,30 +889,7 @@ const ADAPTERS: Record<ProviderKind, QuotaAdapter> = {
         'content-type': 'application/json',
         'accept-language': 'en-US,en',
       })
-      if (body?.success === false) {
-        throw new Error(String(body?.msg ?? body?.message ?? 'z.ai quota query failed'))
-      }
-      const limits: any[] = Array.isArray(body?.data?.limits) ? body.data.limits : []
-      // TOKENS_LIMIT entries are the coding-plan windows (percentage = used);
-      // TIME_LIMIT is the MCP lane and carries no token quota. The nearer
-      // reset is the 5h window, the further one the weekly window.
-      const tokenLimits = limits
-        .filter((item) => item?.type === 'TOKENS_LIMIT')
-        .sort((a, b) => (toNumber(a?.nextResetTime) ?? Infinity) - (toNumber(b?.nextResetTime) ?? Infinity))
-      const rows: UsageRow[] = []
-      tokenLimits.forEach((item, index) => {
-        const percent = toNumber(item?.percentage)
-        if (percent === null) return
-        rows.push({
-          label: index === 0 ? '5h limit' : index === 1 ? 'weekly' : `limit ${index + 1}`,
-          used: percent,
-          limit: 100,
-          remaining: 100 - percent,
-          percent,
-          resetAt: toResetAt(item?.nextResetTime),
-        })
-      })
-      return { balances: null, usages: orderUsageRows(rows) }
+      return { balances: null, usages: parseZaiUsage(body) }
     },
   },
 
